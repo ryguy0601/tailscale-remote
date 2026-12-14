@@ -390,6 +390,9 @@ pub fn launch_preset(preset: &str, dry_run: bool) -> Result<(), String> {
         "browser" => {
             #[cfg(target_os = "linux")]
             {
+                if spawn_detached("omarchy-launch-browser", &[]) {
+                    return Ok(());
+                }
                 for bin in [
                     "chromium",
                     "chromium-browser",
@@ -1808,11 +1811,15 @@ pub fn execute_power_action(action: &str, dry_run: bool) -> Result<(), String> {
                         .unwrap_or(false)
             }
             "lock" => {
-                new_bg_cmd("loginctl")
-                    .arg("lock-session")
-                    .output()
-                    .map(|o| o.status.success())
+                new_bg_cmd("omarchy-system-lock")
+                    .status()
+                    .map(|s| s.success())
                     .unwrap_or(false)
+                    || new_bg_cmd("loginctl")
+                        .arg("lock-session")
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false)
                     || spawn_detached("hyprlock", &[])
                     || spawn_detached("swaylock", &[])
             }
