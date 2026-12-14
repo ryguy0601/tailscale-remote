@@ -1926,6 +1926,145 @@ pub fn execute_power_action(action: &str, dry_run: bool) -> Result<(), String> {
     Err("Power actions unsupported on this OS".to_string())
 }
 
+/// Manages a host-level idle/sleep inhibitor process (e.g. `systemd-inhibit` on Linux).
+pub struct IdleInhibitor {
+    child: Option<std::process::Child>,
+    dry_run_active: bool,
+}
+
+impl Default for IdleInhibitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IdleInhibitor {
+    pub fn new() -> Self {
+        Self {
+            child: None,
+            dry_run_active: false,
+        }
+    }
+
+    pub fn is_active(&mut self) -> bool {
+        if self.dry_run_active {
+            return true;
+        }
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(None) => return true,
+                _ => {
+                    self.child = None;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool, dry_run: bool) -> Result<bool, String> {
+        if !enabled {
+            self.dry_run_active = false;
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            if !dry_run {
+                set_omarchy_stay_awake(false);
+            }
+            return Ok(false);
+        }
+
+        if self.is_active() {
+            return Ok(true);
+        }
+
+        if dry_run {
+            self.dry_run_active = true;
+            return Ok(true);
+        }
+
+        let child = spawn_idle_inhibitor_process()?;
+        self.child = Some(child);
+        set_omarchy_stay_awake(true);
+        Ok(true)
+    }
+}
+
+impl Drop for IdleInhibitor {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            set_omarchy_stay_awake(false);
+        }
+    }
+}
+
+fn set_omarchy_stay_awake(stay_awake: bool) {
+    #[cfg(target_os = "linux")]
+    {
+        let arg = if stay_awake { "stay-awake" } else { "allow-idle" };
+        let _ = new_bg_cmd("omarchy-toggle-idle").arg(arg).status();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = stay_awake;
+    }
+}
+
+fn spawn_idle_inhibitor_process() -> Result<std::process::Child, String> {
+    use std::process::Stdio;
+
+    #[cfg(target_os = "linux")]
+    {
+        return new_bg_cmd("systemd-inhibit")
+            .args([
+                "--what=idle:sleep",
+                "--who=tailscale-remote",
+                "--why=Remote control session active",
+                "--mode=block",
+                "sleep",
+                "infinity",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to start systemd-inhibit: {e}"));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        return new_bg_cmd("caffeinate")
+            .args(["-dimsu"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to start caffeinate: {e}"));
+    }
+
+    #[cfg(windows)]
+    {
+        return new_bg_cmd("powershell")
+            .args([
+                "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class W { [DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint f); }'; [W]::SetThreadExecutionState(0x80000003); while($true){ Start-Sleep 60 }",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to start Windows idle inhibitor: {e}"));
+    }
+
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    Err("Idle inhibition unsupported on this OS".to_string())
+}
+
 /// Discovers Tailscale peers and concurrently probes `port` to find other PCs running `tailscale-remote`.
 pub fn probe_tailnet_peers(port: u16, self_url: &str) -> Vec<TailnetPeerStatus> {
     let mut results = Vec::new();

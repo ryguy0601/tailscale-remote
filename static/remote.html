@@ -1456,6 +1456,10 @@
         <input type="checkbox" id="wakeSettingCheck" />
       </label>
       <label class="setting-row-inline">
+        <span>Keep PC Awake</span>
+        <input type="checkbox" id="keepPcAwakeCheck" />
+      </label>
+      <label class="setting-row-inline">
         <span>Launch Links in App Window</span>
         <input type="checkbox" id="appModeCheck" />
       </label>
@@ -1643,6 +1647,7 @@
       let ws = null;
       let reconnectDelay = 600;
       let reconnectTimer = null;
+      let lastPongAt = Date.now();
       let pingTimer = null;
 
       function sendMsg(obj) {
@@ -1666,13 +1671,21 @@
 
         ws.onopen = () => {
           reconnectDelay = 600;
+          lastPongAt = Date.now();
           connDot.className = "conn-dot ok";
           clearInterval(pingTimer);
           sendMsg({ t: "ping", ts: Date.now() });
-          pingTimer = setInterval(() => sendMsg({ t: "ping", ts: Date.now() }), 3000);
+          pingTimer = setInterval(() => {
+            if (Date.now() - lastPongAt > 8000) {
+              try { ws.close(); } catch {}
+              return;
+            }
+            sendMsg({ t: "ping", ts: Date.now() });
+          }, 3000);
         };
 
         ws.onmessage = (ev) => {
+          lastPongAt = Date.now();
           try {
             const msg = JSON.parse(ev.data);
             if (msg.t === "hello") {
@@ -1777,15 +1790,28 @@
       }
       syncWakeLock();
 
+      function ensureWsConnected() {
+        reconnectDelay = 600;
+        if (!ws || ws.readyState !== WebSocket.OPEN || Date.now() - lastPongAt > 5000) {
+          if (ws && ws.readyState !== WebSocket.CLOSED) {
+            try { ws.close(); } catch {}
+          }
+          ws = null;
+          connectWs();
+        }
+      }
+
       document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "visible") {
-          connectWs();
+          ensureWsConnected();
           syncWakeLock();
           refreshNowPlaying();
           refreshSleepTimer();
         }
       });
-      window.addEventListener("focus", connectWs);
+      window.addEventListener("focus", ensureWsConnected);
+      window.addEventListener("pageshow", ensureWsConnected);
+      window.addEventListener("online", ensureWsConnected);
       connectWs();
 
       // Sticky Modifiers
@@ -2863,6 +2889,7 @@
         syncSettingsUi();
         refreshAudio();
         refreshSleepTimer();
+        refreshKeepPcAwake();
         moreModal.classList.add("open");
       });
       document.getElementById("closeMoreBtn").addEventListener("click", () => moreModal.classList.remove("open"));
@@ -2886,6 +2913,40 @@
         saveSettings();
         syncWakeLock();
       });
+
+      // Keep PC Awake (host idle/screensaver inhibitor)
+      const keepPcAwakeCheck = document.getElementById("keepPcAwakeCheck");
+      async function refreshKeepPcAwake() {
+        try {
+          const r = await apiFetch("/api/keep-awake");
+          if (r.ok) {
+            const data = await r.json();
+            keepPcAwakeCheck.checked = Boolean(data.enabled);
+          }
+        } catch {}
+      }
+      keepPcAwakeCheck.addEventListener("change", async () => {
+        const desired = keepPcAwakeCheck.checked;
+        try {
+          const r = await apiFetch("/api/keep-awake", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: desired }),
+          });
+          const data = await r.json();
+          if (r.ok && data.ok) {
+            keepPcAwakeCheck.checked = Boolean(data.enabled);
+            showToast(data.enabled ? "PC keep-awake enabled" : "PC keep-awake disabled");
+          } else {
+            keepPcAwakeCheck.checked = !desired;
+            showToast(data.error || "Failed to update PC keep-awake");
+          }
+        } catch {
+          keepPcAwakeCheck.checked = !desired;
+          showToast("Failed to update PC keep-awake");
+        }
+      });
+      refreshKeepPcAwake();
 
       // Live Soft Keyboard & Voice/Paste
       const liveInput = document.getElementById("liveInput");

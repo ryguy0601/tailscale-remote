@@ -58,6 +58,7 @@ pub struct AppState {
     pub host_tx: broadcast::Sender<HostEvent>,
     pub shortcuts: RwLock<Vec<ShortcutItem>>,
     pub sleep_timer: Mutex<Option<ActiveSleepTimer>>,
+    pub idle_inhibitor: Mutex<system::IdleInhibitor>,
     pub auth_failures: Mutex<HashMap<IpAddr, Vec<Instant>>>,
 }
 
@@ -89,6 +90,7 @@ impl AppState {
             host_tx,
             shortcuts: RwLock::new(system::load_shortcuts()),
             sleep_timer: Mutex::new(None),
+            idle_inhibitor: Mutex::new(system::IdleInhibitor::new()),
             auth_failures: Mutex::new(HashMap::new()),
         })
     }
@@ -179,6 +181,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(api_get_sleep_timer)
                 .post(api_set_sleep_timer)
                 .delete(api_delete_sleep_timer),
+        )
+        .route(
+            "/api/keep-awake",
+            get(api_get_keep_awake).post(api_set_keep_awake),
         )
         .route("/api/power", post(api_power))
         .route("/api/peers", get(api_peers))
@@ -1235,6 +1241,52 @@ async fn api_delete_sleep_timer(
         }
     }
     Json(sleep_timer_json(&state)).into_response()
+}
+
+#[derive(Deserialize)]
+struct KeepAwakePayload {
+    enabled: bool,
+}
+
+async fn api_get_keep_awake(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Query(query): Query<AuthQuery>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    if let Err(resp) = require_remote_auth(&state, addr.ip(), &query, &headers) {
+        return resp;
+    }
+    let enabled = state
+        .idle_inhibitor
+        .lock()
+        .map(|mut g| g.is_active())
+        .unwrap_or(false);
+    Json(json!({ "ok": true, "enabled": enabled })).into_response()
+}
+
+async fn api_set_keep_awake(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Query(query): Query<AuthQuery>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<KeepAwakePayload>,
+) -> Response {
+    if let Err(resp) = require_remote_auth(&state, addr.ip(), &query, &headers) {
+        return resp;
+    }
+    let result = match state.idle_inhibitor.lock() {
+        Ok(mut guard) => guard.set_enabled(payload.enabled, state.dry_run),
+        Err(_) => Err("Failed to lock idle inhibitor state".to_string()),
+    };
+    match result {
+        Ok(enabled) => Json(json!({ "ok": true, "enabled": enabled })).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]
